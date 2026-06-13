@@ -101,7 +101,19 @@ def inpaint(
             Image.fromarray(result).resize((orig_w, orig_h), Image.LANCZOS)
         )
 
-    return result
+    # LAMA re-renders the whole frame (and the downscale/upscale round-trip
+    # softens it further), which washes out untouched background. Only keep
+    # the model's pixels inside the mask; everything else stays original.
+    # Feather the mask edge so the blend doesn't leave a visible seam.
+    from PIL import ImageFilter
+
+    result = result[:orig_h, :orig_w]
+    alpha = Image.fromarray((mask > 0).astype(np.uint8) * 255)
+    alpha = alpha.filter(ImageFilter.GaussianBlur(radius=2))
+    alpha_f = np.asarray(alpha, dtype=np.float32)[..., np.newaxis] / 255
+    composited = image.astype(np.float32) * (1 - alpha_f) \
+        + result.astype(np.float32) * alpha_f
+    return np.clip(composited, 0, 255).astype(np.uint8)
 
 
 def inpaint_file(

@@ -17,6 +17,73 @@ from px_image2pptx.assemble import assemble_pptx
 from px_image2pptx.textmask import compute_masks
 
 
+def _flatten_flat_regions(
+    result: np.ndarray,
+    ocr_regions: list[dict],
+    pad: int,
+    ring: int = 20,
+    std_thresh: float = 1.5,
+    side_diff_thresh: float = 2.0,
+) -> np.ndarray:
+    """Replace inpainted text boxes on truly uniform backgrounds with a solid fill.
+
+    LAMA's fill inside glyph-shaped masks differs slightly from the
+    surrounding color, leaving text-shaped "fog" on flat backgrounds (white
+    cards, solid panels). For each OCR bbox, sample a ring just outside the
+    padded box in the inpainted result: only when the ring is essentially
+    constant (low std AND the four sides agree — excludes vignettes and
+    gradients, where a constant patch would show seams) is the box replaced
+    with the ring's median color, feathered at the border.
+    """
+    h, w = result.shape[:2]
+    out = result.copy()
+    for r in ocr_regions:
+        b = r["bbox"]
+        x1, y1 = max(0, b["x1"] - pad), max(0, b["y1"] - pad)
+        x2, y2 = min(w, b["x2"] + pad), min(h, b["y2"] + pad)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        rx1, ry1 = max(0, x1 - ring), max(0, y1 - ring)
+        rx2, ry2 = min(w, x2 + ring), min(h, y2 + ring)
+        crop = out[ry1:ry2, rx1:rx2].astype(np.float32)
+        ch, cw = crop.shape[:2]
+        iy1, iy2 = y1 - ry1, y2 - ry1
+        ix1, ix2 = x1 - rx1, x2 - rx1
+
+        ring_sel = np.ones((ch, cw), dtype=bool)
+        ring_sel[iy1:iy2, ix1:ix2] = False
+        ring_px = crop[ring_sel].reshape(-1, 3)
+        if ring_px.shape[0] < 50:
+            continue
+        if ring_px.std(axis=0).max() > std_thresh:
+            continue
+
+        # The four ring sides must agree, otherwise this is a gradient or
+        # vignette and a constant fill would leave a visible patch.
+        sides = []
+        if iy1 > 0:
+            sides.append(np.median(crop[:iy1, :].reshape(-1, 3), axis=0))
+        if iy2 < ch:
+            sides.append(np.median(crop[iy2:, :].reshape(-1, 3), axis=0))
+        if ix1 > 0:
+            sides.append(np.median(crop[:, :ix1].reshape(-1, 3), axis=0))
+        if ix2 < cw:
+            sides.append(np.median(crop[:, ix2:].reshape(-1, 3), axis=0))
+        if len(sides) >= 2:
+            s = np.stack(sides)
+            if (s.max(axis=0) - s.min(axis=0)).max() > side_diff_thresh:
+                continue
+
+        fill = np.median(ring_px, axis=0)
+        alpha = np.zeros((ch, cw), dtype=np.float32)
+        alpha[iy1:iy2, ix1:ix2] = 1.0
+        alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=6)
+        alpha = np.clip(alpha * 1.6, 0.0, 1.0)[..., np.newaxis]
+        blended = crop * (1 - alpha) + fill[np.newaxis, np.newaxis, :] * alpha
+        out[ry1:ry2, rx1:rx2] = np.clip(blended, 0, 255).astype(np.uint8)
+    return out
+
+
 def image_to_pptx(
     image_path: str | Path,
     output_path: str | Path = "output.pptx",
@@ -100,6 +167,11 @@ def image_to_pptx(
 
         image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
         result = inpaint(image_rgb, dilated_mask, max_size=max_inpaint_size)
+        # The padded bbox must cover everything the dilated mask may touch
+        # (clip padding + dilation) so the solid fill replaces every LAMA pixel.
+        result = _flatten_flat_regions(
+            result, ocr_regions, pad=mask_padding + dilation,
+        )
 
         if save_intermediates:
             bg_path = str(wdir / "background.png")
