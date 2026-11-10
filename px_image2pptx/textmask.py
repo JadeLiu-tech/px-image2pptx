@@ -146,6 +146,86 @@ def clip_mask_to_ocr(
     return np.minimum(mask, ocr_mask)
 
 
+def fill_glyph_holes(mask: np.ndarray) -> np.ndarray:
+    """Fill enclosed holes so hollow glyph outlines become solid.
+
+    Large bright/colored text on dark backgrounds is often detected only by
+    its Canny outline; without filling, inpaint erases the outline but keeps
+    the glyph interior.
+    """
+    # Seal small gaps, then fill each component's convex hull. Hulls cover
+    # glyph interiors even when the detected outline is an open curve
+    # (closed-contour fill and floodfill both fail in that case). Slight
+    # over-coverage is harmless: this mask is dilated before inpainting.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(
+        closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
+    )
+    hulls = [cv2.convexHull(c) for c in contours]
+    filled = mask.copy()
+    cv2.drawContours(filled, hulls, -1, 255, thickness=cv2.FILLED)
+    return filled
+
+
+def backfill_sparse_regions(
+    mask: np.ndarray,
+    ocr_regions: list[dict],
+    min_coverage: float = 0.08,
+) -> np.ndarray:
+    """Fill whole OCR bboxes where ink detection clearly failed.
+
+    OCR has already confirmed text exists in these boxes; if the detected
+    ink covers almost none of the box (e.g. colored text with contrast the
+    threshold missed), inpainting the full rectangle beats leaving the text.
+    """
+    h, w = mask.shape[:2]
+    out = mask.copy()
+    for r in ocr_regions:
+        b = r["bbox"]
+        y1, x1 = max(0, b["y1"]), max(0, b["x1"])
+        y2, x2 = min(h, b["y2"]), min(w, b["x2"])
+        if y2 <= y1 or x2 <= x1:
+            continue
+        region = mask[y1:y2, x1:x2]
+        coverage = float(np.count_nonzero(region)) / region.size
+        if coverage < min_coverage:
+            out[y1:y2, x1:x2] = 255
+    return out
+
+
+def region_otsu_ink(
+    image_bgr: np.ndarray,
+    ocr_regions: list[dict],
+) -> np.ndarray:
+    """Detect ink inside each OCR bbox with a local, polarity-agnostic Otsu.
+
+    The global detector targets dark-on-light text; bright or colored text on
+    dark backgrounds is only partially caught (outlines via Canny), leaving
+    strokes unmasked. Within an OCR-confirmed bbox the text is the minority
+    class, so a local Otsu threshold taking whichever side is smaller catches
+    full glyphs regardless of polarity.
+    """
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    mask = np.zeros((h, w), dtype=np.uint8)
+    for r in ocr_regions:
+        b = r["bbox"]
+        y1, x1 = max(0, b["y1"]), max(0, b["x1"])
+        y2, x2 = min(h, b["y2"]), min(w, b["x2"])
+        if (y2 - y1) < 4 or (x2 - x1) < 4:
+            continue
+        crop = gray[y1:y2, x1:x2]
+        _, th = cv2.threshold(
+            crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+        )
+        if np.count_nonzero(th) > th.size / 2:
+            th = cv2.bitwise_not(th)
+        mask[y1:y2, x1:x2] = np.maximum(mask[y1:y2, x1:x2], th)
+    return mask
+
+
 def compute_masks(
     image_bgr: np.ndarray,
     ocr_regions: list[dict],
@@ -153,15 +233,19 @@ def compute_masks(
     dilation: int = 12,
     padding: int = 15,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Full textmask pipeline: detect → clip to OCR → dilate.
+    """Full textmask pipeline: detect → clip to OCR → fill → dilate.
 
     Returns:
         (tight_mask, clipped_mask, dilated_mask)
         - tight_mask: raw ink pixels (for color sampling)
         - clipped_mask: tight mask AND-ed with OCR bboxes
-        - dilated_mask: clipped + dilation (for inpainting)
+        - dilated_mask: clipped + hole-fill + sparse backfill + dilation
+          (for inpainting)
     """
     tight = detect_text_ink(image_bgr, sensitivity=sensitivity)
     clipped = clip_mask_to_ocr(tight, ocr_regions, padding=padding)
-    dilated = dilate_mask(clipped, dilation)
+    solid = np.maximum(clipped, region_otsu_ink(image_bgr, ocr_regions))
+    solid = fill_glyph_holes(solid)
+    solid = backfill_sparse_regions(solid, ocr_regions)
+    dilated = dilate_mask(solid, dilation)
     return tight, clipped, dilated
